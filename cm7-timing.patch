@@ -343,7 +343,7 @@ index fbb6c44..e8215af 100644
          sidtab_destroy(backup_sepolicy->sidtab);
          kfree(backup_sepolicy->sidtab);
 diff --git a/kernel/hook/syscall_hook_manager.c b/kernel/hook/syscall_hook_manager.c
-index 2f066cb..3642b87 100644
+index 2f066cb..a170505 100644
 --- a/kernel/hook/syscall_hook_manager.c
 +++ b/kernel/hook/syscall_hook_manager.c
 @@ -15,6 +15,8 @@
@@ -355,7 +355,7 @@ index 2f066cb..3642b87 100644
  #include "hook/syscall_hook_manager.h"
  #include "hook/tp_marker.h"
  #include "feature/sucompat.h"
-@@ -92,6 +94,22 @@ static struct kretprobe *syscall_unregfunc_rp = NULL;
+@@ -92,9 +94,28 @@ static struct kretprobe *syscall_unregfunc_rp = NULL;
  #endif
  
  #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
@@ -378,7 +378,13 @@ index 2f066cb..3642b87 100644
  // sys_enter handler: redirect hooked syscalls to the dispatcher
  static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
  {
-@@ -105,7 +123,7 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
++    if (!ksu_task_marked(current))
++        return;
++
+ #if defined(__x86_64__)
+     if (unlikely(in_compat_syscall()))
+ #elif defined(__aarch64__)
+@@ -105,7 +126,7 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
      if (ksu_dispatcher_nr < 0)
          return;
  
@@ -387,7 +393,7 @@ index 2f066cb..3642b87 100644
          struct pt_regs *current_regs = task_pt_regs(current);
  
  #if defined(__x86_64__)
-@@ -135,7 +153,9 @@ void __init ksu_syscall_hook_manager_init(void)
+@@ -135,18 +156,21 @@ void __init ksu_syscall_hook_manager_init(void)
      ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
      ksu_register_syscall_hook(__NR_execve, ksu_hook_execve);
      ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
@@ -398,7 +404,22 @@ index 2f066cb..3642b87 100644
      ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
  
  #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
-@@ -172,7 +192,6 @@ void __exit ksu_syscall_hook_manager_exit(void)
+     ret = register_trace_prio_sys_enter(ksu_sys_enter_handler, NULL, INT_MIN);
+-#ifndef CONFIG_KRETPROBES
+-    ksu_mark_running_process_locked();
+-#endif
+     if (ret) {
+         pr_err("hook_manager: failed to register sys_enter tracepoint: %d\n", ret);
+     } else {
+         pr_info("hook_manager: sys_enter tracepoint registered\n");
++        /* Do not rely on the syscall_regfunc kretprobe: it is skipped when
++         * another syscall tracepoint listener already enabled the event.
++         * Recompute our per-task marks so existing apps are classified. */
++        ksu_mark_running_process();
+     }
+ #endif
+ 
+@@ -172,7 +196,6 @@ void __exit ksu_syscall_hook_manager_exit(void)
      ksu_unregister_syscall_hook(__NR_setresuid);
      ksu_unregister_syscall_hook(__NR_execve);
      ksu_unregister_syscall_hook(__NR_execveat);
@@ -406,6 +427,91 @@ index 2f066cb..3642b87 100644
      ksu_unregister_syscall_hook(__NR_faccessat);
  
      ksu_syscall_hook_exit();
+diff --git a/kernel/hook/tp_marker.c b/kernel/hook/tp_marker.c
+index 489a0d7..800baf1 100644
+--- a/kernel/hook/tp_marker.c
++++ b/kernel/hook/tp_marker.c
+@@ -45,6 +45,9 @@ void ksu_clear_task_tracepoint_flag_if_needed(struct task_struct *t)
+ {
+     unsigned long flags;
+     spin_lock_irqsave(&tracepoint_reg_lock, flags);
++    /* Always drop our own redirect mark; leave the shared syscall tracepoint
++     * flag alone while another listener is using it. */
++    clear_tsk_thread_flag(t, TIF_KSU_SYSCALL_TRACEPOINT_REDIRECT);
+     if (tracepoint_reg_count <= 1) {
+         ksu_clear_task_tracepoint_flag(t);
+     }
+@@ -57,10 +60,17 @@ static void handle_process_mark(bool mark)
+     struct task_struct *p, *t;
+     read_lock(&tasklist_lock);
+     for_each_process_thread (p, t) {
+-        if (mark)
+-            ksu_set_task_tracepoint_flag(t);
+-        else
++        if (mark) {
++            /* Shared tracepoint flag only: keep per-process KSU redirect
++             * marks untouched when another syscall tracepoint user is active. */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
++            set_task_syscall_work(t, SYSCALL_TRACEPOINT);
++#else
++            set_tsk_thread_flag(t, TIF_SYSCALL_TRACEPOINT);
++#endif
++        } else {
+             ksu_clear_task_tracepoint_flag(t);
++        }
+     }
+     read_unlock(&tasklist_lock);
+ }
+@@ -133,11 +143,7 @@ int ksu_get_task_mark(pid_t pid)
+     if (task) {
+         get_task_struct(task);
+         rcu_read_unlock();
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+-        marked = test_task_syscall_work(task, SYSCALL_TRACEPOINT) ? 1 : 0;
+-#else
+-        marked = test_tsk_thread_flag(task, TIF_SYSCALL_TRACEPOINT) ? 1 : 0;
+-#endif
++        marked = ksu_task_marked(task) ? 1 : 0;
+         put_task_struct(task);
+     } else {
+         rcu_read_unlock();
+diff --git a/kernel/hook/tp_marker.h b/kernel/hook/tp_marker.h
+index c4e3691..45a2f34 100644
+--- a/kernel/hook/tp_marker.h
++++ b/kernel/hook/tp_marker.h
+@@ -5,6 +5,16 @@
+ #include <linux/sched.h>
+ #include <linux/thread_info.h>
+ 
++// Keep KSU redirect marks separate from the shared syscall tracepoint flag.
++// The handler must early-return on unmarked tasks so other syscall tracepoint
++// listeners cannot make faccessat measurably slower for ordinary apps.
++#define TIF_KSU_SYSCALL_TRACEPOINT_REDIRECT 62
++
++static inline bool ksu_task_marked(struct task_struct *t)
++{
++    return test_tsk_thread_flag(t, TIF_KSU_SYSCALL_TRACEPOINT_REDIRECT);
++}
++
+ // Process marking for tracepoint
+ void ksu_mark_all_process(void);
+ void ksu_unmark_all_process(void);
+@@ -21,6 +31,7 @@ static inline void ksu_set_task_tracepoint_flag(struct task_struct *t)
+ #else
+     set_tsk_thread_flag(t, TIF_SYSCALL_TRACEPOINT);
+ #endif
++    set_tsk_thread_flag(t, TIF_KSU_SYSCALL_TRACEPOINT_REDIRECT);
+ }
+ 
+ static inline void ksu_clear_task_tracepoint_flag(struct task_struct *t)
+@@ -30,6 +41,7 @@ static inline void ksu_clear_task_tracepoint_flag(struct task_struct *t)
+ #else
+     clear_tsk_thread_flag(t, TIF_SYSCALL_TRACEPOINT);
+ #endif
++    clear_tsk_thread_flag(t, TIF_KSU_SYSCALL_TRACEPOINT_REDIRECT);
+ }
+ 
+ void ksu_clear_task_tracepoint_flag_if_needed(struct task_struct *t);
 diff --git a/kernel/infra/btf_parser.c b/kernel/infra/btf_parser.c
 new file mode 100644
 index 0000000..b95926f
