@@ -1,0 +1,117 @@
+name: Auto-release patched LKM
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.detect.outputs.should_run }}
+      upstream: ${{ steps.detect.outputs.upstream }}
+      target_tag: ${{ steps.detect.outputs.target_tag }}
+      release_tag: ${{ steps.detect.outputs.release_tag }}
+    steps:
+      - id: detect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM: "rifsxd/KernelSU-Next"
+        run: |
+          set -euo pipefail
+          TAG=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name 2>/dev/null || true)
+          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+            TAG=$(git ls-remote --tags --refs "https://github.com/$UPSTREAM.git" 'v*' \
+              | awk '{print $2}' | sed 's#refs/tags/##' \
+              | grep -Ev -- '-(rc|beta|alpha|legacy)' | sort -V | tail -1)
+          fi
+          if [ -z "$TAG" ]; then
+            echo "No upstream tag found"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          EXISTING=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
+            --json tagName --jq '.[].tagName' | grep -E "^${TAG}-cm7\." || true)
+          if [ -n "$EXISTING" ]; then
+            echo "Already released upstream $TAG as: $EXISTING"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "New upstream tag: $TAG"
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
+          echo "upstream=$UPSTREAM" >> "$GITHUB_OUTPUT"
+          echo "target_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}-cm7.1" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: "ghcr.io/ylarod/ddk-min:android14-6.1-20260828"
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Checkout upstream and apply CM7 patch
+        env:
+          UPSTREAM: ${{ needs.check.outputs.upstream }}
+          TARGET_TAG: ${{ needs.check.outputs.target_tag }}
+        run: |
+          set -euo pipefail
+          cp cm7-timing.patch /tmp/cm7-timing.patch
+          git fetch --depth 1 "https://github.com/$UPSTREAM.git" "refs/tags/$TARGET_TAG"
+          git checkout -B cm7-release FETCH_HEAD
+          if ! git apply --3way /tmp/cm7-timing.patch; then
+            git apply --recount /tmp/cm7-timing.patch
+          fi
+      - name: Build android14-6.1 LKM
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cd "$GITHUB_WORKSPACE/kernel"
+          CONFIG_KSU=m CC=clang make
+          cp kernelsu.ko "$GITHUB_WORKSPACE/out/android14-6.1_kernelsu.ko"
+          llvm-strip -d "$GITHUB_WORKSPACE/out/android14-6.1_kernelsu.ko" || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cm7-lkm
+          path: out/*.ko
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    if: needs.check.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: cm7-lkm
+          path: files
+      - name: Create release and prune old CM7 releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.check.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ needs.check.outputs.target_tag }}
+        run: |
+          set -euo pipefail
+          REPO="$GITHUB_REPOSITORY"
+          SHAS=$(sha256sum files/*.ko | sed 's#files/##')
+          NOTES="Automated CM7 patch release for upstream ${UPSTREAM_TAG}.
+
+CM7 sucompat timing fix: skip faccessat tracepoint/dispatcher redirect for non-allowed UIDs; leave newfstatat/fstatat64 unhooked.
+
+Assets:
+${SHAS}"
+          gh release create "$TAG" files/*.ko --repo "$REPO" \
+            --title "${TAG} (android14-6.1)" --notes "$NOTES"
+          gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName' \
+            | grep -E -- '-cm7\.' | grep -vx "$TAG" \
+            | while read -r old; do
+                gh release delete "$old" --repo "$REPO" --yes --cleanup-tag || gh release delete "$old" --repo "$REPO" --yes || true
+                gh api -X DELETE "repos/$REPO/git/refs/tags/$old" >/dev/null 2>&1 || true
+              done
