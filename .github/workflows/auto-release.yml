@@ -101,14 +101,16 @@ jobs:
           set -euo pipefail
           REPO="$GITHUB_REPOSITORY"
           SHAS=$(sha256sum files/*.ko | sed 's#files/##')
-          NOTES="Automated CM7 patch release for upstream ${UPSTREAM_TAG}.
-
-CM7 sucompat timing fix: skip faccessat tracepoint/dispatcher redirect for non-allowed UIDs; leave newfstatat/fstatat64 unhooked.
-
-Assets:
-${SHAS}"
+          {
+            echo "Automated CM7 patch release for upstream ${UPSTREAM_TAG}."
+            echo
+            echo "CM7 sucompat timing fix: skip faccessat tracepoint/dispatcher redirect for non-allowed UIDs; leave newfstatat/fstatat64 unhooked."
+            echo
+            echo "Assets:"
+            echo "$SHAS"
+          } > /tmp/notes.md
           gh release create "$TAG" files/*.ko --repo "$REPO" \
-            --title "${TAG} (android14-6.1)" --notes "$NOTES"
+            --title "${TAG} (android14-6.1)" --notes-file /tmp/notes.md
           gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName' \
             | grep -E -- '-cm7\.' | grep -vx "$TAG" \
             | while read -r old; do
