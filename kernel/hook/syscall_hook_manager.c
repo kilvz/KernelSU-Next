@@ -15,6 +15,8 @@
 
 #include "arch.h"
 #include "klog.h" // IWYU pragma: keep
+#include <linux/cred.h>
+#include "policy/allowlist.h"
 #include "hook/syscall_hook_manager.h"
 #include "hook/tp_marker.h"
 #include "feature/sucompat.h"
@@ -92,6 +94,22 @@ static struct kretprobe *syscall_unregfunc_rp = NULL;
 #endif
 
 #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
+/*
+ * sucompat redirects only need to reach processes that may use su. Skipping
+ * the dispatcher for other processes keeps access() on its native syscall
+ * path and avoids the extra sucompat dispatch latency that timing probes can
+ * observe on faccessat. fchownat is not hooked, so per-call overhead on
+ * faccessat alone appears as a sorted-rank timing anomaly.
+ */
+static bool ksu_should_redirect_syscall(long id)
+{
+    if (!ksu_has_syscall_hook(id))
+        return false;
+    if (id == __NR_faccessat)
+        return ksu_is_allow_uid_for_current(current_uid().val);
+    return true;
+}
+
 // sys_enter handler: redirect hooked syscalls to the dispatcher
 static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
 {
@@ -105,7 +123,7 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
     if (ksu_dispatcher_nr < 0)
         return;
 
-    if (ksu_has_syscall_hook(id)) {
+    if (ksu_should_redirect_syscall(id)) {
         struct pt_regs *current_regs = task_pt_regs(current);
 
 #if defined(__x86_64__)
@@ -135,7 +153,9 @@ void __init ksu_syscall_hook_manager_init(void)
     ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
     ksu_register_syscall_hook(__NR_execve, ksu_hook_execve);
     ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
-    ksu_register_syscall_hook(__NR_newfstatat, ksu_hook_newfstatat);
+    /* newfstatat is deliberately left unhooked: its per-call tracepoint
+     * overhead is visible to statx/fstatat timing probes even for apps that
+     * cannot use su. sucompat still handles execve/execveat and faccessat. */
     ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
 
 #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
@@ -172,7 +192,6 @@ void __exit ksu_syscall_hook_manager_exit(void)
     ksu_unregister_syscall_hook(__NR_setresuid);
     ksu_unregister_syscall_hook(__NR_execve);
     ksu_unregister_syscall_hook(__NR_execveat);
-    ksu_unregister_syscall_hook(__NR_newfstatat);
     ksu_unregister_syscall_hook(__NR_faccessat);
 
     ksu_syscall_hook_exit();
