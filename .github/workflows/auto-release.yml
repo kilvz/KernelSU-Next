@@ -22,8 +22,9 @@ jobs:
           UPSTREAM: "rifsxd/KernelSU-Next"
         run: |
           set -euo pipefail
-          TAG=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name 2>/dev/null || true)
-          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+          TAG=$(gh api "repos/$UPSTREAM/releases/latest" --jq '.tag_name // empty' 2>/dev/null || true)
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]'; then
+            TAG=""
             TAG=$(git ls-remote --tags --refs "https://github.com/$UPSTREAM.git" 'v*' \
               | awk '{print $2}' | sed 's#refs/tags/##' \
               | grep -Ev -- '-(rc|beta|alpha|legacy)' | sort -V | tail -1)
