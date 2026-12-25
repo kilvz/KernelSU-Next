@@ -1,5 +1,349 @@
+diff --git a/kernel/Kbuild b/kernel/Kbuild
+index b9a8980..ddce5f3 100644
+--- a/kernel/Kbuild
++++ b/kernel/Kbuild
+@@ -23,6 +23,7 @@ kernelsu-objs += infra/event_queue.o
+ kernelsu-objs += infra/seccomp_cache.o
+ kernelsu-objs += infra/su_mount_ns.o
+ kernelsu-objs += infra/symbol_resolver.o
++kernelsu-objs += infra/btf_parser.o
+ 
+ ifneq ($(CONFIG_KSU_DISABLE_MANAGER),y)
+ kernelsu-objs += manager/apk_sign.o
+@@ -37,6 +38,7 @@ kernelsu-objs += policy/feature.o
+ kernelsu-objs += runtime/boot_event.o
+ kernelsu-objs += runtime/ksud_integration.o
+ 
++kernelsu-objs += selinux/inode.o
+ kernelsu-objs += selinux/selinux.o
+ kernelsu-objs += selinux/rules.o
+ kernelsu-objs += selinux/sepolicy.o
+diff --git a/kernel/core/init.c b/kernel/core/init.c
+index f60c2fd..a545c0f 100644
+--- a/kernel/core/init.c
++++ b/kernel/core/init.c
+@@ -91,6 +91,7 @@ module_param_named(bundled, ksu_bundled, bool, 0);
+ 
+ int __init kernelsu_init(void)
+ {
++	int ret;
+ #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
+     // If the kernel has the hardening patch, X86_FEATURE_INDIRECT_SAFE must be set
+     if (!boot_cpu_has(X86_FEATURE_INDIRECT_SAFE)) {
+@@ -133,6 +134,14 @@ int __init kernelsu_init(void)
+ 	}
+ 
+ 	ksu_init_symbol_resolver();
++
++	ret = ksu_selinux_inode_init();
++	if (ret) {
++		put_cred(ksu_cred);
++		ksu_cred = NULL;
++		return ret;
++	}
++
+ 	ksu_syscall_hook_init();
+ 
+ 	ksu_feature_init();
+diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
+index fbb6c44..e8215af 100644
+--- a/kernel/feature/selinux_hide.c
++++ b/kernel/feature/selinux_hide.c
+@@ -1,7 +1,15 @@
+ #include "selinux_hide.h"
+ #include "infra/symbol_resolver.h"
+ #include "linux/jump_label.h"
++#include "linux/rcupdate.h"
+ #include "selinux/sepolicy.h"
++#include "selinux/selinux.h"
++#include "ss/policydb.h"
++#include <ss/sidtab.h>
++#include <linux/audit.h>
++#include <linux/capability.h>
++#include <linux/security.h>
++#include <linux/xattr.h>
+ #include <linux/cred.h>
+ #include <linux/cpu.h>
+ #include <linux/memory.h>
+@@ -32,6 +40,7 @@
+ static DEFINE_MUTEX(selinux_hide_mutex);
+ static bool ksu_selinux_hide_enabled __read_mostly = false;
+ static bool ksu_selinux_hide_running __read_mostly = false;
++static bool ksu_selinux_hide_keep_backup __read_mostly = false;
+ 
+ enum sel_inos {
+     SEL_ROOT_INO = 2,
+@@ -77,9 +86,68 @@ static void (*context_struct_compute_av_fn)(struct policydb *policydb, struct co
+ static struct selinux_state fake_state;
+ #endif
+ 
++typedef int (*cap_capable_t)(const struct cred *cred, struct user_namespace *targ_ns, int cap, unsigned int opts);
++static cap_capable_t cap_capable_fn = NULL;
++typedef void (*audit_log_n_untrustedstring_t)(struct audit_buffer *ab, const char *string, size_t len);
++static audit_log_n_untrustedstring_t audit_log_n_untrustedstring_fn = NULL;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
++typedef int (*security_validate_transition_t)(u32 oldsid, u32 newsid, u32 tasksid, u16 tclass);
++#else
++typedef int (*security_validate_transition_t)(struct selinux_state *state, u32 oldsid, u32 newsid, u32 tasksid,
++                                              u16 tclass);
++#endif
++static security_validate_transition_t security_validate_transition_fn = NULL;
++
+ static write_op_fn *context_write, *access_write;
+ static write_op_fn orig_context_write, orig_access_write;
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
++#define ksu_avc_has_perm_compat(...) avc_has_perm(__VA_ARGS__)
++#define ksu_security_validate_transition_compat(...) security_validate_transition_fn(__VA_ARGS__)
++#else
++#define ksu_avc_has_perm_compat(...) avc_has_perm(&selinux_state, __VA_ARGS__)
++#define ksu_security_validate_transition_compat(...) security_validate_transition_fn(&selinux_state, __VA_ARGS__)
++#endif
++
++/*
++ * Validate a requested context against the original (pre-KSU) policy and
++ * return the corresponding live-policy SID.  Contexts for types added by KSU
++ * or by later module policies therefore fail with -EINVAL, matching a stock
++ * kernel for unknown types, instead of revealing that the type exists via a
++ * relabel denial.
++ */
++static int security_context_to_sid_live(const char *scontext, u32 scontext_len, u32 *sid)
++{
++    struct selinux_policy *policy;
++    struct sidtab_entry *entry;
++    struct context ctx;
++    u32 backup_sid;
++    int rc;
++
++    if (!scontext_len)
++        return -EINVAL;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
++    rc = security_context_to_sid_with_policy(backup_sepolicy, scontext, scontext_len, &backup_sid, SECSID_NULL,
++                                             GFP_KERNEL);
++#else
++    rc = security_context_to_sid(&fake_state, scontext, scontext_len, &backup_sid, GFP_KERNEL);
++#endif
++    if (rc)
++        return rc;
++
++    rcu_read_lock();
++    policy = rcu_dereference(selinux_state.policy);
++    entry = sidtab_search_entry(backup_sepolicy->sidtab, backup_sid);
++    if (!entry) {
++        rcu_read_unlock();
++        return -EINVAL;
++    }
++    ctx = entry->context;
++    rc = sidtab_context_to_sid(policy->sidtab, &ctx, sid);
++    rcu_read_unlock();
++    return rc;
++}
++
+ static ssize_t my_write_context(struct file *file, char *buf, size_t size)
+ {
+     // apply to all app uids
+@@ -244,6 +312,134 @@ call_orig:
+     return ((setprocattr_fn)selinux_setprocattr_hook.original)(name, value, size);
+ }
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
++static int (*inode_doinit_with_dentry_fn)(struct inode *inode, struct dentry *dentry);
++static struct ksu_lsm_hook selinux_inode_setxattr_hook;
++typedef typeof(((union security_list_options *)0)->inode_setxattr) inode_setxattr_fn;
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
++static int __nocfi my_inode_setxattr(struct mnt_idmap *idmap, struct dentry *dentry, const char *name,
++                                     const void *value, size_t size, int flags)
++#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
++static int __nocfi my_inode_setxattr(struct user_namespace *mnt_userns, struct dentry *dentry, const char *name,
++                                     const void *value, size_t size, int flags)
++#else
++static int __nocfi my_inode_setxattr(struct dentry *dentry, const char *name, const void *value, size_t size, int flags)
++#endif
++{
++    struct inode *inode = d_backing_inode(dentry);
++    struct inode_security_struct *isec;
++    struct superblock_security_struct *sbsec;
++    struct common_audit_data ad;
++    u32 sid = current_sid(), newsid, backup_sid;
++    int rc, backup_rc;
++
++    if (likely(current_uid().val < 10000) || strcmp(name, XATTR_NAME_SELINUX))
++        goto call_orig;
++
++    // Keep native force parsing for callers with CAP_MAC_ADMIN
++    if (!cap_capable_fn || !cap_capable_fn(current_cred(), &init_user_ns, CAP_MAC_ADMIN, CAP_OPT_NOAUDIT))
++        goto call_orig;
++
++    sbsec = ksu_selinux_superblock(inode->i_sb);
++    if (!sbsec || !(sbsec->flags & SBLABEL_MNT))
++        return -EOPNOTSUPP;
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
++    if (!inode_owner_or_capable(idmap, inode))
++#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
++    if (!inode_owner_or_capable(mnt_userns, inode))
++#else
++    if (!inode_owner_or_capable(inode))
++#endif
++        return -EPERM;
++
++    isec = ksu_selinux_inode(inode);
++    if (IS_ERR(isec))
++        return PTR_ERR(isec);
++    if (!isec)
++        return -EINVAL;
++    // Match backing_inode_security: keep old label if reload fails
++    if (READ_ONCE(isec->initialized) != LABEL_INITIALIZED && inode_doinit_with_dentry_fn)
++        inode_doinit_with_dentry_fn(inode, dentry);
++
++    ad.type = LSM_AUDIT_DATA_DENTRY;
++    ad.u.dentry = dentry;
++    rc = ksu_avc_has_perm_compat(sid, isec->sid, isec->sclass, FILE__RELABELFROM, &ad);
++    if (rc)
++        return rc;
++
++    // Keep context parsing after native relabelfrom check
++    rc = security_context_to_sid_live(value, size, &newsid);
++    if (rc == -ESTALE) {
++        rc = security_context_to_sid_live(value, size, &newsid);
++    }
++
++    if (rc == -EINVAL) {
++        struct audit_buffer *ab;
++        size_t audit_size = value ? size : 0;
++
++        if (!audit_log_n_untrustedstring_fn)
++            goto call_orig;
++
++        // Strip only final NUL so embedded NUL bytes remain in audit log
++        if (audit_size && ((const char *)value)[audit_size - 1] == '\0')
++            audit_size--;
++        ab = audit_log_start(audit_context(), GFP_ATOMIC, AUDIT_SELINUX_ERR);
++        if (ab) {
++            audit_log_format(ab, "op=setxattr invalid_context=");
++            audit_log_n_untrustedstring_fn(ab, value, audit_size);
++            audit_log_end(ab);
++        }
++    }
++    if (rc)
++        return rc;
++
++    rc = ksu_avc_has_perm_compat(sid, newsid, isec->sclass, FILE__RELABELTO, &ad);
++    if (rc)
++        return rc;
++    if (!security_validate_transition_fn)
++        goto call_orig;
++    rc = ksu_security_validate_transition_compat(isec->sid, newsid, sid, isec->sclass);
++    if (rc)
++        return rc;
++    return ksu_avc_has_perm_compat(newsid, sbsec->sid, SECCLASS_FILESYSTEM, FILESYSTEM__ASSOCIATE, &ad);
++
++call_orig:
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
++    return ((inode_setxattr_fn)selinux_inode_setxattr_hook.original)(idmap, dentry, name, value, size, flags);
++#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
++    return ((inode_setxattr_fn)selinux_inode_setxattr_hook.original)(mnt_userns, dentry, name, value, size, flags);
++#else
++    return ((inode_setxattr_fn)selinux_inode_setxattr_hook.original)(dentry, name, value, size, flags);
++#endif
++}
++
++static struct ksu_lsm_hook selinux_inode_setxattr_hook =
++    KSU_LSM_HOOK_INIT(inode_setxattr, "selinux_inode_setxattr", my_inode_setxattr, 0);
++
++static int selinux_hide_init_setxattr(void)
++{
++    int ret;
++
++    ret = ksu_selinux_superblock_init();
++    if (ret)
++        return ret;
++
++    inode_doinit_with_dentry_fn = ksu_resolve_symbol_for_functable_hook("inode_doinit_with_dentry");
++    // Set original before publishing callback to other CPUs
++    selinux_inode_setxattr_hook.original = ksu_resolve_symbol_for_functable_hook("selinux_inode_setxattr");
++    if (!selinux_inode_setxattr_hook.original)
++        return -ENOENT;
++    return 0;
++}
++#else
++static int selinux_hide_init_setxattr(void)
++{
++    return 0;
++}
++#endif
++
+ static DEFINE_STATIC_KEY_FALSE(fake_status_initialize_key);
+ static struct page *fake_status = NULL;
+ 
+@@ -328,6 +524,11 @@ static int ksu_selinux_hide_enable()
+         pr_err("no backup sepolicy available, please save feature and reboot to retry!\n");
+         return -EAGAIN;
+     }
++    ret = selinux_hide_init_setxattr();
++    if (ret) {
++        pr_err("selinux_hide: init: setxattr helpers err: %d\n", ret);
++        return ret;
++    }
+     selinux_write_op = find_kernel_symbol_exact("write_op");
+     if (!selinux_write_op) {
+         pr_err("selinux_hide: no write_op found!\n");
+@@ -349,10 +550,22 @@ static int ksu_selinux_hide_enable()
+     fake_state.policy = backup_sepolicy;
+ #endif
+ 
++    cap_capable_fn = find_kernel_symbol_exact("cap_capable");
++    if (!cap_capable_fn)
++        pr_warn("cap_capable not found!\n");
++    audit_log_n_untrustedstring_fn = find_kernel_symbol_exact("audit_log_n_untrustedstring");
++    if (!audit_log_n_untrustedstring_fn)
++        pr_warn("audit_log_n_untrustedstring not found!\n");
++    security_validate_transition_fn = find_kernel_symbol_exact("security_validate_transition");
++    if (!security_validate_transition_fn)
++        pr_warn("security_validate_transition not found!\n");
++
+     context_write = &selinux_write_op[SEL_CONTEXT];
+     pr_info("selinux_hide: context_write: 0x%lx [%pSb]\n", (unsigned long)*context_write, *context_write);
+     write_op_fn my = my_write_context;
+     orig_context_write = *context_write;
++    // Keep backup once hooks may run, including failed enable attempts
++    ksu_selinux_hide_keep_backup = true;
+     ret = ksu_patch_text(context_write, &my, sizeof(my), KSU_PATCH_TEXT_FLUSH_DCACHE);
+     if (ret) {
+         pr_err("selinux_hide: init: patch_text context_write err: %d\n", ret);
+@@ -375,6 +588,12 @@ static int ksu_selinux_hide_enable()
+         goto unhook;
+     }
+ 
++    ret = ksu_lsm_hook(&selinux_inode_setxattr_hook);
++    if (ret) {
++        pr_err("selinux_hide: init: selinux_inode_setxattr_hook err: %d\n", ret);
++        goto unhook;
++    }
++
+     return 0;
+ 
+ unhook:
+@@ -385,6 +604,7 @@ unhook:
+ static void ksu_selinux_hide_unhook()
+ {
+     int ret;
++    ksu_lsm_unhook(&selinux_inode_setxattr_hook);
+     if (orig_context_write) {
+         ret =
+             ksu_patch_text(context_write, &orig_context_write, sizeof(orig_context_write), KSU_PATCH_TEXT_FLUSH_DCACHE);
+@@ -527,7 +747,7 @@ void __exit ksu_selinux_hide_exit()
+ void ksu_selinux_hide_drop_backup_if_unused()
+ {
+     mutex_lock(&selinux_hide_mutex);
+-    if (!ksu_selinux_hide_running && backup_sepolicy) {
++    if (!ksu_selinux_hide_keep_backup && !ksu_selinux_hide_running && backup_sepolicy) {
+         pr_info("selinux_hide is not enabled - drop backup_sepolicy\n");
+         sidtab_destroy(backup_sepolicy->sidtab);
+         kfree(backup_sepolicy->sidtab);
 diff --git a/kernel/hook/syscall_hook_manager.c b/kernel/hook/syscall_hook_manager.c
-index 2f066cb..732d61b 100644
+index 2f066cb..3642b87 100644
 --- a/kernel/hook/syscall_hook_manager.c
 +++ b/kernel/hook/syscall_hook_manager.c
 @@ -15,6 +15,8 @@
@@ -27,7 +371,7 @@ index 2f066cb..732d61b 100644
 +    if (!ksu_has_syscall_hook(id))
 +        return false;
 +    if (id == __NR_faccessat)
-+        return ksu_is_allow_uid_for_current(current_uid().val);
++        return ksu_is_allow_uid_for_current_fast(current_uid().val);
 +    return true;
 +}
 +
@@ -62,3 +406,319 @@ index 2f066cb..732d61b 100644
      ksu_unregister_syscall_hook(__NR_faccessat);
  
      ksu_syscall_hook_exit();
+diff --git a/kernel/infra/btf_parser.c b/kernel/infra/btf_parser.c
+new file mode 100644
+index 0000000..b95926f
+--- /dev/null
++++ b/kernel/infra/btf_parser.c
+@@ -0,0 +1,72 @@
++#include "infra/btf_parser.h"
++
++#if defined(MODULE) && defined(CONFIG_DEBUG_INFO_BTF)
++#include <linux/bpf.h>
++#include <linux/btf.h>
++#include <linux/err.h>
++#include <linux/errno.h>
++#include <linux/string.h>
++
++#include "klog.h"
++
++int ksu_btf_field(const char *structure, const char *member, u32 kind, u32 size, struct ksu_btf_field *field)
++{
++    const struct btf *btf;
++    const struct btf_type *type;
++    const struct btf_member *m;
++    s32 id;
++    u32 i;
++
++    pr_info("BTF: acquiring vmlinux metadata for %s.%s\n", structure, member);
++    btf = bpf_get_btf_vmlinux();
++    if (IS_ERR_OR_NULL(btf)) {
++        pr_err("BTF: vmlinux metadata unavailable (%ld)\n", btf ? PTR_ERR(btf) : -ENOENT);
++        return btf ? PTR_ERR(btf) : -ENOENT;
++    }
++
++    pr_info("BTF: looking up struct %s\n", structure);
++    id = btf_find_by_name_kind(btf, structure, BTF_KIND_STRUCT);
++    if (id < 0)
++        return id;
++    type = btf_type_by_id(btf, id);
++    if (!type)
++        return -EINVAL;
++
++    for_each_member (i, type, m) {
++        const struct btf_type *member_type;
++        const char *name = btf_name_by_offset(btf, m->name_off);
++        u32 bits, bytes, bitfield_size;
++
++        if (!name)
++            return -EINVAL;
++        if (strcmp(name, member))
++            continue;
++        bits = m->offset;
++        bitfield_size = 0;
++        if (BTF_INFO_KFLAG(type->info)) {
++            bitfield_size = BTF_MEMBER_BITFIELD_SIZE(bits);
++            bits = BTF_MEMBER_BIT_OFFSET(bits);
++        }
++        bytes = bits / 8;
++        if (bitfield_size || !size || (bits & 7) || bytes % size || bytes > type->size || size > type->size - bytes)
++            return -EINVAL;
++        member_type = btf_type_skip_modifiers(btf, m->type, NULL);
++        if (!member_type || BTF_INFO_KIND(member_type->info) != kind)
++            return -EINVAL;
++        if (kind == BTF_KIND_INT) {
++            u32 info = *(const u32 *)(member_type + 1);
++
++            if (member_type->size != size || BTF_INT_OFFSET(info) || BTF_INT_BITS(info) != size * 8 ||
++                (BTF_INT_ENCODING(info) & (BTF_INT_CHAR | BTF_INT_BOOL)))
++                return -EINVAL;
++        } else if (kind != BTF_KIND_PTR || size != sizeof(void *)) {
++            return -EINVAL;
++        }
++        field->offset = bytes;
++        field->struct_size = type->size;
++        pr_info("BTF: resolved %s.%s at %u, struct size %u\n", structure, member, bytes, type->size);
++        return 0;
++    }
++    return -ENOENT;
++}
++#endif
+diff --git a/kernel/infra/btf_parser.h b/kernel/infra/btf_parser.h
+new file mode 100644
+index 0000000..e74629b
+--- /dev/null
++++ b/kernel/infra/btf_parser.h
+@@ -0,0 +1,15 @@
++#ifndef __KSU_BTF_PARSER_H
++#define __KSU_BTF_PARSER_H
++
++#include <linux/types.h>
++
++#if defined(MODULE) && defined(CONFIG_DEBUG_INFO_BTF)
++
++struct ksu_btf_field {
++    u32 offset;
++    u32 struct_size;
++};
++
++int ksu_btf_field(const char *structure, const char *member, u32 kind, u32 size, struct ksu_btf_field *field);
++#endif
++#endif
+diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c
+index becf29d..4a16450 100644
+--- a/kernel/policy/allowlist.c
++++ b/kernel/policy/allowlist.c
+@@ -67,6 +67,15 @@ struct perm_data {
+ static DEFINE_HASHTABLE(allow_list, ALLOW_LIST_BITS);
+ static u16 allow_list_count = 0;
+ 
++#define KSU_FAST_UID_MAX 20000
++static u8 ksu_fast_allow_uids[KSU_FAST_UID_MAX];
++
++static inline void ksu_fast_allow_update(uid_t uid, bool allow)
++{
++    if (uid >= 10000 && uid < KSU_FAST_UID_MAX)
++        WRITE_ONCE(ksu_fast_allow_uids[uid], allow ? 1 : 0);
++}
++
+ #define KERNEL_SU_ALLOWLIST "/data/adb/ksu/.allowlist"
+ 
+ void ksu_persistent_allow_list(void);
+@@ -207,6 +216,7 @@ int ksu_set_app_profile(struct app_profile *profile)
+             }
+             kref_init(&np->ref);
+             memcpy(&np->profile, profile, sizeof(*profile));
++            ksu_fast_allow_update(np->profile.curr_uid, np->profile.allow_su);
+             hlist_replace_rcu(&p->list, &np->list);
+             put_perm_data(p);
+             goto out;
+@@ -229,6 +239,7 @@ int ksu_set_app_profile(struct app_profile *profile)
+ 
+     kref_init(&np->ref);
+     memcpy(&np->profile, profile, sizeof(*profile));
++            ksu_fast_allow_update(np->profile.curr_uid, np->profile.allow_su);
+     if (profile->allow_su) {
+         pr_info("set root profile, key: %s, uid: %d, gid: %d, context: %s\n", profile->key, profile->curr_uid,
+                 profile->rp_config.profile.gid,
+@@ -293,6 +304,16 @@ bool __ksu_is_allow_uid_for_current(uid_t uid)
+ 	return __ksu_is_allow_uid(uid);
+ }
+ 
++bool ksu_is_allow_uid_for_current_fast(uid_t uid)
++{
++    if (likely(uid >= 10000 && uid < KSU_FAST_UID_MAX)) {
++        if (unlikely(is_uid_manager(uid)))
++            return true;
++        return READ_ONCE(ksu_fast_allow_uids[uid]) != 0;
++    }
++    return __ksu_is_allow_uid_for_current(uid);
++}
++
+ bool ksu_uid_should_umount(uid_t uid)
+ {
+     struct app_profile *profile;
+@@ -605,6 +626,7 @@ void ksu_prune_allowlist(bool (*is_uid_valid)(uid_t, char *, void *),
+             hlist_del_rcu(&np->list);
+             put_perm_data(np);
+             --allow_list_count;
++            ksu_fast_allow_update(uid, false);
+         }
+     }
+     mutex_unlock(&allowlist_mutex);
+@@ -630,6 +652,7 @@ void __exit ksu_allowlist_exit(void)
+ 	mutex_lock(&allowlist_mutex);
+ 	hash_for_each_safe (allow_list, i, tmp, np, list) {
+ 		hlist_del(&np->list);
++        ksu_fast_allow_update(np->profile.curr_uid, false);
+ 		put_perm_data(np);
+ 	}
+ 	mutex_unlock(&allowlist_mutex);
+diff --git a/kernel/policy/allowlist.h b/kernel/policy/allowlist.h
+index 589a25d..99d39de 100644
+--- a/kernel/policy/allowlist.h
++++ b/kernel/policy/allowlist.h
+@@ -26,6 +26,7 @@ bool __ksu_is_allow_uid(uid_t uid);
+ 
+ // Check if the uid is in allow list, or current is ksu domain root
+ bool __ksu_is_allow_uid_for_current(uid_t uid);
++bool ksu_is_allow_uid_for_current_fast(uid_t uid);
+ #define ksu_is_allow_uid_for_current(uid)                                      \
+     unlikely(__ksu_is_allow_uid_for_current(uid))
+ 
+diff --git a/kernel/selinux/inode.c b/kernel/selinux/inode.c
+new file mode 100644
+index 0000000..1aa11cc
+--- /dev/null
++++ b/kernel/selinux/inode.c
+@@ -0,0 +1,93 @@
++#include <linux/errno.h>
++#include <linux/err.h>
++#include <linux/fs.h>
++#include <linux/uaccess.h>
++
++#include "objsec.h"
++#include "selinux/selinux.h"
++#include "infra/btf_parser.h"
++#include "klog.h"
++
++#if defined(MODULE) && defined(CONFIG_DEBUG_INFO_BTF)
++#include <uapi/linux/btf.h>
++
++static u32 inode_blob_offset __ro_after_init;
++
++int __init ksu_selinux_inode_init(void)
++{
++    struct ksu_btf_field blob_field;
++    s32 blob_offset;
++    int ret;
++
++    ret = ksu_btf_field("lsm_blob_sizes", "lbs_inode", BTF_KIND_INT, sizeof(int), &blob_field);
++    if (ret)
++        goto fail;
++    ret = copy_from_kernel_nofault(&blob_offset, (const char *)&selinux_blob_sizes + blob_field.offset,
++                                   sizeof(blob_offset));
++    if (ret) {
++        pr_err("selinux_blob_sizes.lbs_inode unreadable (%d)\n", ret);
++        goto fail;
++    }
++    if (blob_offset < 0 || blob_offset % __alignof__(struct inode_security_struct)) {
++        ret = -EINVAL;
++        goto fail;
++    }
++    inode_blob_offset = blob_offset;
++    pr_info("offset from vmlinux.btf, lbs_inode@%u, blob=%u\n", blob_field.offset, inode_blob_offset);
++    return 0;
++fail:
++    pr_err("vmlinux BTF (%d) unreadable!\n", ret);
++    return ret;
++}
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
++static u32 superblock_blob_offset;
++
++int ksu_selinux_superblock_init(void)
++{
++    struct ksu_btf_field field;
++    s32 offset;
++    int ret;
++
++    ret = ksu_btf_field("lsm_blob_sizes", "lbs_superblock", BTF_KIND_INT, sizeof(int), &field);
++    if (ret)
++        return ret;
++    ret = copy_from_kernel_nofault(&offset, (const char *)&selinux_blob_sizes + field.offset, sizeof(offset));
++    if (ret)
++        return ret;
++    if (offset < 0 || offset % __alignof__(struct superblock_security_struct))
++        return -EINVAL;
++    superblock_blob_offset = offset;
++    return 0;
++}
++#endif
++#endif
++
++struct inode_security_struct *ksu_selinux_inode(const struct inode *inode)
++{
++#if defined(MODULE) && defined(CONFIG_DEBUG_INFO_BTF)
++    struct inode_security_struct *security;
++
++    if (!inode->i_security)
++        return NULL;
++    security = (void *)((char *)inode->i_security + inode_blob_offset);
++    if (READ_ONCE(security->inode) != inode) {
++        pr_err("Can not resolve inode_security_struct offset, current offset got: %d\n", inode_blob_offset);
++        return ERR_PTR(-EINVAL);
++    }
++    return security;
++#else
++    return selinux_inode(inode);
++#endif
++}
++
++struct superblock_security_struct *ksu_selinux_superblock(const struct super_block *sb)
++{
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 13, 0)
++    return sb->s_security;
++#elif defined(MODULE) && defined(CONFIG_DEBUG_INFO_BTF)
++    return (void *)((char *)sb->s_security + superblock_blob_offset);
++#else
++    return selinux_superblock(sb);
++#endif
++}
+diff --git a/kernel/selinux/selinux.h b/kernel/selinux/selinux.h
+index a17ed22..2c764ad 100644
+--- a/kernel/selinux/selinux.h
++++ b/kernel/selinux/selinux.h
+@@ -37,6 +37,32 @@ void setup_ksu_cred();
+ 
+ void escape_to_root_for_adb_root();
+ 
++struct inode;
++struct inode_security_struct;
++struct inode_security_struct *ksu_selinux_inode(const struct inode *inode);
++
++struct super_block;
++struct superblock_security_struct;
++struct superblock_security_struct *ksu_selinux_superblock(const struct super_block *sb);
++
++#if defined(MODULE) && defined(CONFIG_DEBUG_INFO_BTF)
++int __init ksu_selinux_inode_init(void);
++#else
++static inline int ksu_selinux_inode_init(void)
++{
++    return 0;
++}
++#endif
++
++#if defined(MODULE) && defined(CONFIG_DEBUG_INFO_BTF) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
++int ksu_selinux_superblock_init(void);
++#else
++static inline int ksu_selinux_superblock_init(void)
++{
++    return 0;
++}
++#endif
++
+ extern u32 ksu_file_sid;
+ 
+ #endif

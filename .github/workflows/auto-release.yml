@@ -3,6 +3,12 @@ on:
   schedule:
     - cron: "23 */6 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Force rebuild/release of the current upstream tag with the current patch"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -22,9 +28,8 @@ jobs:
           UPSTREAM: "rifsxd/KernelSU-Next"
         run: |
           set -euo pipefail
-          TAG=$(gh api "repos/$UPSTREAM/releases/latest" --jq '.tag_name // empty' 2>/dev/null || true)
-          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]'; then
-            TAG=""
+          TAG=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name 2>/dev/null || true)
+          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
             TAG=$(git ls-remote --tags --refs "https://github.com/$UPSTREAM.git" 'v*' \
               | awk '{print $2}' | sed 's#refs/tags/##' \
               | grep -Ev -- '-(rc|beta|alpha|legacy)' | sort -V | tail -1)
@@ -36,16 +41,24 @@ jobs:
           fi
           EXISTING=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
             --json tagName --jq '.[].tagName' | grep -E "^${TAG}-cm7\." || true)
-          if [ -n "$EXISTING" ]; then
+          FORCE="${{ inputs.force }}"
+          if [ -n "$EXISTING" ] && [ "$FORCE" != "true" ]; then
             echo "Already released upstream $TAG as: $EXISTING"
             echo "should_run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "New upstream tag: $TAG"
+          SUFFIX=1
+          while gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
+            --json tagName --jq '.[].tagName' | grep -qx "${TAG}-cm7.${SUFFIX}" || \
+            git ls-remote --tags --refs "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/${TAG}-cm7.${SUFFIX}" \
+              | grep -q .; do
+            SUFFIX=$((SUFFIX + 1))
+          done
+          echo "Target upstream tag: $TAG (forcing=$FORCE)"
           echo "should_run=true" >> "$GITHUB_OUTPUT"
           echo "upstream=$UPSTREAM" >> "$GITHUB_OUTPUT"
           echo "target_tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "release_tag=${TAG}-cm7.1" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}-cm7.${SUFFIX}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: check
@@ -102,19 +115,16 @@ jobs:
           set -euo pipefail
           REPO="$GITHUB_REPOSITORY"
           SHAS=$(sha256sum files/*.ko | sed 's#files/##')
-          {
-            echo "Automated CM7 patch release for upstream ${UPSTREAM_TAG}."
-            echo
-            echo "CM7 sucompat timing fix: skip faccessat tracepoint/dispatcher redirect for non-allowed UIDs; leave newfstatat/fstatat64 unhooked."
-            echo
-            echo "Assets:"
-            echo "$SHAS"
-          } > /tmp/notes.md
+          NOTES="Automated CM7 patch release for upstream ${UPSTREAM_TAG}.
+
+CM7 fixes: fast non-allowed UID check for faccessat sucompat redirect; leave newfstatat/fstatat64 unhooked; hide KSU-added SELinux policy types from app inode_setxattr relabel checks (KernelSU-Next).
+
+Assets:
+${SHAS}"
           gh release create "$TAG" files/*.ko --repo "$REPO" \
-            --title "${TAG} (android14-6.1)" --notes-file /tmp/notes.md
+            --title "${TAG} (android14-6.1)" --notes "$NOTES"
           gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName' \
             | grep -E -- '-cm7\.' | grep -vx "$TAG" \
             | while read -r old; do
-                gh release delete "$old" --repo "$REPO" --yes --cleanup-tag || gh release delete "$old" --repo "$REPO" --yes || true
-                gh api -X DELETE "repos/$REPO/git/refs/tags/$old" >/dev/null 2>&1 || true
+                gh release delete "$old" --repo "$REPO" --yes --cleanup-tag || true
               done
