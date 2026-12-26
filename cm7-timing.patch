@@ -343,7 +343,7 @@ index fbb6c44..e8215af 100644
          sidtab_destroy(backup_sepolicy->sidtab);
          kfree(backup_sepolicy->sidtab);
 diff --git a/kernel/hook/syscall_hook_manager.c b/kernel/hook/syscall_hook_manager.c
-index 2f066cb..a170505 100644
+index 2f066cb..ad63b37 100644
 --- a/kernel/hook/syscall_hook_manager.c
 +++ b/kernel/hook/syscall_hook_manager.c
 @@ -15,6 +15,8 @@
@@ -398,10 +398,11 @@ index 2f066cb..a170505 100644
      ksu_register_syscall_hook(__NR_execve, ksu_hook_execve);
      ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
 -    ksu_register_syscall_hook(__NR_newfstatat, ksu_hook_newfstatat);
-+    /* newfstatat is deliberately left unhooked: its per-call tracepoint
-+     * overhead is visible to statx/fstatat timing probes even for apps that
-+     * cannot use su. sucompat still handles execve/execveat and faccessat. */
-     ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
+-    ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
++    /* newfstatat and faccessat are deliberately left unhooked: their
++     * per-call tracepoint overhead is visible to timing probes even for apps
++     * that cannot use su. sucompat still handles execve/execveat for su. */
++    /* leave faccessat unhooked for timing parity with fchownat */
  
  #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
      ret = register_trace_prio_sys_enter(ksu_sys_enter_handler, NULL, INT_MIN);
@@ -419,14 +420,15 @@ index 2f066cb..a170505 100644
      }
  #endif
  
-@@ -172,7 +196,6 @@ void __exit ksu_syscall_hook_manager_exit(void)
+@@ -172,8 +196,6 @@ void __exit ksu_syscall_hook_manager_exit(void)
      ksu_unregister_syscall_hook(__NR_setresuid);
      ksu_unregister_syscall_hook(__NR_execve);
      ksu_unregister_syscall_hook(__NR_execveat);
 -    ksu_unregister_syscall_hook(__NR_newfstatat);
-     ksu_unregister_syscall_hook(__NR_faccessat);
+-    ksu_unregister_syscall_hook(__NR_faccessat);
  
      ksu_syscall_hook_exit();
+ 
 diff --git a/kernel/hook/tp_marker.c b/kernel/hook/tp_marker.c
 index 489a0d7..800baf1 100644
 --- a/kernel/hook/tp_marker.c
